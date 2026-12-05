@@ -34,7 +34,9 @@ A pull request counts as ready only when all of this holds:
 
 When you confirm, each pull request is checked again right before its merge and merged only at the commit you saw. If someone pushed in the meantime, it's skipped. Merges go through GitHub's API with `bypass_rules: false`, so even an admin token can't skip repository rules.
 
-Merges are sent about a second apart and finish in parallel. If one lands and makes another conflict, GitHub refuses the second one and the dialog tells you. You can stop a run at any time; merges already sent are left to finish.
+The dialog's **Merge order** picks the sequence. **As listed** follows the list on the page. **PR number, lowest first** and **PR number, highest first** merge one pull request at a time, each landing before the next is sent, so they reach the base branch in exactly that order. If one is skipped or fails, the run stops there and the rest are not sent.
+
+In list order, merges are sent about a second apart and finish in parallel. If one lands and makes another conflict, GitHub refuses the second one and the dialog tells you. You can stop a run at any time; merges already sent are left to finish.
 
 ## Install
 

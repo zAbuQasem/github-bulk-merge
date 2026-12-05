@@ -423,6 +423,27 @@
 
   const METHOD_LABELS = { MERGE: 'Create a merge commit', SQUASH: 'Squash and merge', REBASE: 'Rebase and merge' };
 
+  // Merge orders offered in the dialog. compare: null keeps the list's own order. oneAtATime:
+  // each merge finishes before the next is sent, so they land in exactly this order; otherwise
+  // merges are sent a second apart and GitHub may finish them in any order. A new order is one
+  // more entry here.
+  const ORDERS = {
+    list: { label: 'As listed', hint: '', compare: null, oneAtATime: false },
+    'number-asc': {
+      label: 'PR number, lowest first',
+      hint: 'Merged one at a time, lowest number first: each lands before the next is sent. If one does not merge, the run stops there.',
+      compare: (a, b) => a.number - b.number,
+      oneAtATime: true,
+    },
+    'number-desc': {
+      label: 'PR number, highest first',
+      hint: 'Merged one at a time, highest number first: each lands before the next is sent. If one does not merge, the run stops there.',
+      compare: (a, b) => b.number - a.number,
+      oneAtATime: true,
+    },
+  };
+  const DEFAULT_ORDER = 'list';
+
   function openDialog(included, excluded) {
     dialogOpen = true;
     const { owner, repo } = page;
@@ -433,6 +454,10 @@
 
     const methodSelect = el('select', { className: 'prm-select', id: 'prm-method' },
       ...methods.map(method => el('option', { value: method, textContent: METHOD_LABELS[method] ?? method, selected: method === preferred })));
+
+    const orderSelect = el('select', { className: 'prm-select', id: 'prm-order', 'aria-describedby': 'prm-order-hint' },
+      ...Object.entries(ORDERS).map(([value, { label }]) => el('option', { value, textContent: label, selected: value === DEFAULT_ORDER })));
+    const orderHint = el('p', { className: 'prm-hint', id: 'prm-order-hint' });
 
     const items = new Map();
     const list = el('ol', { className: 'prm-list', 'aria-label': 'Pull requests to merge' });
@@ -448,6 +473,19 @@
       items.set(pr.number, { item, state, detail });
       list.append(item);
     }
+
+    // The list order as GitHub showed it, so As listed can always be restored.
+    const listed = [...included];
+    const applyOrder = () => {
+      const order = ORDERS[orderSelect.value] ?? ORDERS[DEFAULT_ORDER];
+      const sorted = order.compare ? [...listed].sort(order.compare) : listed;
+      included.splice(0, included.length, ...sorted);
+      list.append(...included.map(pr => items.get(pr.number).item));
+      orderHint.textContent = order.hint;
+      orderHint.hidden = !order.hint;
+    };
+    orderSelect.addEventListener('change', applyOrder);
+    applyOrder();
 
     const excludedSection = excluded.length === 0 ? null : el('section', { className: 'prm-excluded', 'aria-labelledby': 'prm-excluded-title' },
       el('h3', { id: 'prm-excluded-title', className: 'prm-excluded-title', textContent: `Not included (${excluded.length})` }),
@@ -472,6 +510,10 @@
         el('div', { className: 'prm-field' },
           el('label', { htmlFor: 'prm-method', textContent: 'Merge method' }),
           el('span', { className: 'prm-select-wrap' }, methodSelect, icon('chevron', 'prm-select-chevron'))),
+        el('div', { className: 'prm-field' },
+          el('label', { htmlFor: 'prm-order', textContent: 'Merge order' }),
+          el('span', { className: 'prm-select-wrap' }, orderSelect, icon('chevron', 'prm-select-chevron'))),
+        orderHint,
         list,
         excludedSection),
       el('footer', { className: 'prm-footer' }, progress, cancel, confirm));
@@ -527,6 +569,8 @@
     const start = async () => {
       setPhase('running');
       methodSelect.disabled = true;
+      orderSelect.disabled = true;
+      const { oneAtATime } = ORDERS[orderSelect.value] ?? ORDERS[DEFAULT_ORDER];
       close.hidden = true;
       confirm.hidden = true;
       cancel.textContent = 'Stop sending';
@@ -545,12 +589,12 @@
         send({ type: 'merge-stop' });
       };
       const unconfirmed = detail => ({ status: 'failed', detail: `${detail} Check this pull request before retrying.`, fatal: true, uncertain: true });
-      const settled = new Set();
+      const settled = new Map(); // number -> final status
       let note = '';
       const settle = (number, result) => {
         if (settled.has(number)) return;
-        settled.add(number);
         const final = ['merged', 'skipped', 'failed'].includes(result?.status) ? result : unconfirmed('Lost contact with the extension.');
+        settled.set(number, final.status);
         setItem(number, final.status, final.detail);
         tally[final.status] += 1;
         if (final.status === 'merged' || final.uncertain) anyMerged = true;
@@ -582,7 +626,8 @@
           settle(number, result);
         }
       };
-      let sending = true;
+      // One at a time: nothing collects in the background; each merge is awaited after sending.
+      let sending = !oneAtATime;
       const collect = async () => {
         let wait = 1_000;
         while (sending || pending.size) {
@@ -609,7 +654,7 @@
             pending.delete(number);
             submitted(number, result);
           }
-          if (!sending && !lastTry && pending.size) progress.textContent = `Waiting for GitHub to finish ${pending.size}`;
+          if (!sending && !lastTry && !oneAtATime && pending.size) progress.textContent = `Waiting for GitHub to finish ${pending.size}`;
         }
       };
       const collecting = collect();
@@ -620,11 +665,34 @@
             settle(pr.number, { status: 'skipped', detail: note ? 'Not sent' : 'Stopped before sending' });
             continue;
           }
-          progress.textContent = `Sending ${index + 1} of ${count}`;
+          progress.textContent = `${oneAtATime ? 'Merging' : 'Sending'} ${index + 1} of ${count}`;
           setItem(pr.number, 'checking');
           const result = await send({ type: 'merge-submit', number: pr.number, headOid: pr.headOid, method });
           submitted(pr.number, result);
-          if (result?.sent && index < included.length - 1) await sleep(1_000);
+          if (!oneAtATime) {
+            if (result?.sent && index < included.length - 1) await sleep(1_000);
+            continue;
+          }
+          await collect();
+          // Someone else moved the base branch: try once more right away, so the order holds.
+          if (retries.at(-1) === pr.number) {
+            retries.pop();
+            lastTry = true;
+            if (stopRequested) {
+              settle(pr.number, { status: 'skipped', detail: 'Not sent' });
+            } else {
+              progress.textContent = `Trying ${index + 1} of ${count} again`;
+              setItem(pr.number, 'checking');
+              submitted(pr.number, await send({ type: 'merge-submit', number: pr.number, headOid: pr.headOid, method }));
+              await collect();
+            }
+            lastTry = false;
+          }
+          // Later PRs may build on this one, so the run stops rather than merge out of order.
+          if (settled.get(pr.number) !== 'merged' && !note && !stopRequested) {
+            note = `Stopped: #${pr.number} did not merge, so the rest were not sent to keep the order.`;
+            stopRun();
+          }
         }
         sending = false;
         await collecting;

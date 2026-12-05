@@ -257,6 +257,16 @@
   cursor: not-allowed;
 }
 
+.prm-hint {
+  margin: -4px 0 0;
+  color: var(--fgColor-muted, #59636e);
+  font-size: 12px;
+}
+
+.prm-hint[hidden] {
+  display: none;
+}
+
 .prm-select-chevron {
   position: absolute;
   top: 50%;
